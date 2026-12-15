@@ -1,13 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { accountTypes, categories, debtCategories } from '../i18n'
-import { isoDate } from '../lib/finance'
+import { isoDate, formatMoney, parseLocalDate, toNumber } from '../lib/finance'
+import { computeRemainingFromSchedule, effectiveStartingTotal, prepareDebtSaveFields } from '../lib/debtSchedule'
 
 const frequencyOptions = ['monthly', 'quarterly', 'semiannual', 'yearly', 'once']
 const recurringFrequencyOptions = ['monthly', 'quarterly', 'semiannual', 'yearly']
 
 const incomeDefaults = { name: '', amount: '', frequency: 'monthly', occurrence_date: '', active: true, notes: '' }
 const expenseDefaults = { name: '', category: categories[0], amount: '', frequency: 'monthly', due_date: '', expense_type: 'fixed', expense_kind: 'fixed_payment', payment_mode: 'automatic_debit', active: true, notes: '' }
-const debtDefaults = { name: '', debt_category: 'dispo', initial_amount: '', remaining_balance: '', final_payment: '', monthly_payment: '', interest_rate: '', estimated_end_date: '', payment_due_day: '', priority: 3, status: 'active' }
+const debtDefaults = { name: '', debt_category: 'dispo', starting_total: '', initial_amount: '', remaining_balance: '', final_payment: '', monthly_payment: '', first_payment_date: '', payment_due_day: '', interest_rate: '', estimated_end_date: '', priority: 3, status: 'active' }
 const accountDefaults = { name: '', account_type: 'checking', current_balance: '0', currency: 'EUR', include_in_safe_balance: true, has_overdraft: false, overdraft_limit: '0', overdraft_interest: '', notes: '' }
 const journalDefaults = { entry_date: isoDate(new Date()), description: '', amount: '', category: categories[1], store: '', person: 'family', product_name: '', quantity: '', unit: '', unit_price: '', entry_mode: 'quick', notes: '' }
 const workAbsenceDefaults = { work_date: isoDate(new Date()), start_time: '07:00', end_time: '16:00', location: '', object_name: '', work_reason: '', kilometers: '', break_minutes: '0', entry_source: 'manual', notes: '', confirmed: false }
@@ -56,16 +57,105 @@ export function ExpenseForm({ t, initialItem, onSubmit, onCancel }) {
   )
 }
 
-export function DebtForm({ t, initialItem, onSubmit, onCancel }) {
+export function DebtForm({ t, initialItem, paymentLog = [], currency = 'EUR', locale = 'ro-RO', onSubmit, onCancel }) {
   return (
-    <FormShell title={t('debts')} defaults={debtDefaults} initialItem={initialItem} submitLabel={initialItem ? t('save') : t('addDebt')} cancelLabel={t('cancel')} onSubmit={onSubmit} onCancel={onCancel}>
-      {({ values, update }) => (
+    <FormShell
+      title={t('debts')}
+      defaults={debtDefaults}
+      initialItem={initialItem}
+      submitLabel={initialItem ? t('save') : t('addDebt')}
+      cancelLabel={t('cancel')}
+      onSubmit={(values) => onSubmit(prepareDebtSaveFields({ ...values, id: initialItem?.id || 'new' }))}
+      onCancel={onCancel}
+    >
+      {(shell) => (
+        <DebtFormFields
+          t={t}
+          initialItem={initialItem}
+          paymentLog={paymentLog}
+          currency={currency}
+          locale={locale}
+          {...shell}
+        />
+      )}
+    </FormShell>
+  )
+}
+
+function DebtFormFields({ t, initialItem, paymentLog, currency, locale, values, update, setValues }) {
+  const [showDetails, setShowDetails] = useState(Boolean(toNumber(values.final_payment)))
+  const previewDebt = useMemo(() => {
+    const debtId = initialItem?.id
+    const log = debtId ? paymentLog.filter((row) => row.debt_id === debtId) : []
+    return {
+      ...values,
+      starting_total: effectiveStartingTotal(values),
+      id: debtId || 'preview',
+      __scheduleLog: log,
+    }
+  }, [values, initialItem?.id, paymentLog])
+
+  const preview = useMemo(() => {
+    if (!previewDebt.first_payment_date || !toNumber(previewDebt.monthly_payment)) return null
+    const log = previewDebt.__scheduleLog || []
+    const { __scheduleLog, ...debt } = previewDebt
+    return computeRemainingFromSchedule(debt, log, new Date())
+  }, [previewDebt])
+
+  useEffect(() => {
+    if (!values.first_payment_date) return
+    const parsed = parseLocalDate(values.first_payment_date)
+    if (!parsed) return
+    const day = parsed.getDate()
+    if (toNumber(values.payment_due_day) !== day) {
+      setValues((current) => ({ ...current, payment_due_day: day }))
+    }
+  }, [values.first_payment_date, values.payment_due_day, setValues])
+
+  return (
+    <>
+      <TextInput name="name" label={t('name')} value={values.name} onChange={update} required />
+      <SelectInput name="debt_category" label={t('debtCategory')} value={values.debt_category} onChange={update} options={debtCategories} />
+      <MoneyInput name="starting_total" label={t('debtStartingTotal')} value={values.starting_total} onChange={update} required />
+      <p className="muted full-span" style={{ margin: '-0.2rem 0 0', fontSize: '0.82rem', lineHeight: 1.45 }}>{t('debtStartingTotalHint')}</p>
+      <MoneyInput name="monthly_payment" label={t('monthlyPayment')} value={values.monthly_payment} onChange={update} required />
+      <TextInput name="first_payment_date" label={t('debtFirstPaymentDate')} type="date" value={values.first_payment_date} onChange={update} required />
+      <p className="muted full-span" style={{ margin: '-0.2rem 0 0', fontSize: '0.82rem', lineHeight: 1.45 }}>{t('debtFormScheduleHint')}</p>
+      {preview ? (
+        <div className="full-span debt-form-preview">
+          <p>
+            <strong>{t('debtFormPaidSoFar') || 'Plătit până azi'}:</strong>{' '}
+            {formatMoney(preview.paidTotal, currency, locale)}
+            {' · '}
+            <strong>{t('remainingBalance')}:</strong>{' '}
+            {formatMoney(preview.leftTotal, currency, locale)}
+            {preview.installmentCount > 0 && (
+              <span className="muted">
+                {' '}
+                ({(t('debtComputedRemainingCount') || '{count} rate până azi').replace('{count}', String(preview.installmentCount))})
+              </span>
+            )}
+          </p>
+          {toNumber(values.final_payment) > 0 && (
+            <p className="muted" style={{ margin: 0, fontSize: '0.85rem' }}>
+              {t('remainingBalance')}: {formatMoney(preview.remaining_balance, currency, locale)}
+              {' · '}
+              {t('finalPayment')}: {formatMoney(preview.final_payment, currency, locale)}
+            </p>
+          )}
+        </div>
+      ) : (
+        <p className="muted full-span" style={{ margin: 0, fontSize: '0.85rem' }}>
+          {t('debtFormPreviewMissing')}
+        </p>
+      )}
+      <div className="full-span">
+        <button type="button" className="ghost small" onClick={() => setShowDetails((open) => !open)}>
+          {showDetails ? t('debtFormHideDetails') : t('debtFormShowDetails')}
+        </button>
+      </div>
+      {showDetails && (
         <>
-          <TextInput name="name" label={t('name')} value={values.name} onChange={update} required />
-          <SelectInput name="debt_category" label={t('debtCategory')} value={values.debt_category} onChange={update} options={debtCategories} />
-          <MoneyInput name="initial_amount" label={t('initialAmount')} value={values.initial_amount} onChange={update} />
-          <MoneyInput name="remaining_balance" label={t('remainingBalance')} value={values.remaining_balance} onChange={update} />
-          <MoneyInput name="monthly_payment" label={t('monthlyPayment')} value={values.monthly_payment} onChange={update} />
           <TextInput
             name="payment_due_day"
             label={t('debtMonthlyDueDay')}
@@ -77,7 +167,6 @@ export function DebtForm({ t, initialItem, onSubmit, onCancel }) {
             value={values.payment_due_day ?? ''}
             onChange={update}
           />
-          <p className="muted full-span" style={{ margin: '-0.2rem 0 0', fontSize: '0.82rem', lineHeight: 1.45 }}>{t('debtMonthlyDueDayHint')}</p>
           <TextInput name="final_payment" label={t('finalPayment')} type="number" min="0" step="0.01" value={values.final_payment} onChange={update} />
           <TextInput name="interest_rate" label={t('interestRate')} type="number" step="0.001" value={values.interest_rate} onChange={update} />
           <TextInput name="estimated_end_date" label={t('estimatedEndDate')} type="date" value={values.estimated_end_date} onChange={update} />
@@ -85,7 +174,7 @@ export function DebtForm({ t, initialItem, onSubmit, onCancel }) {
           <TextInput name="priority" label={t('priority')} type="number" value={values.priority} onChange={update} />
         </>
       )}
-    </FormShell>
+    </>
   )
 }
 
@@ -194,7 +283,7 @@ function FormShell({ title, defaults, initialItem, isEditing = Boolean(initialIt
         {isEditing && <span>{submitLabel}</span>}
       </div>
       <form onSubmit={handleSubmit} className="form-grid">
-        {children({ values, update })}
+        {children({ values, update, setValues })}
         <div className="form-actions">
           {isEditing && <button type="button" className="secondary" onClick={onCancel}>{cancelLabel}</button>}
           <button type="submit">{submitLabel}</button>
@@ -253,6 +342,11 @@ function normalizeInitial(defaults, item) {
     if (item.frequency === 'once') normalized.expense_kind = 'one_time_expense'
     else if (item.payment_mode === 'variable_tracking' || item.expense_type === 'variable') normalized.expense_kind = 'variable_budget'
     else normalized.expense_kind = 'fixed_payment'
+  }
+  if ('starting_total' in defaults && item) {
+    if (!toNumber(normalized.starting_total)) {
+      normalized.starting_total = toNumber(normalized.initial_amount) + toNumber(normalized.final_payment)
+    }
   }
   return normalizeSubmit(normalized)
 }

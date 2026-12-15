@@ -1,4 +1,23 @@
-import { isoDate, parseLocalDate, toNumber } from './finance'
+import { isoDate, parseLocalDate, startOfDay, toNumber } from './finance'
+
+/** Ignore last_auto dates in the future (bad data from early manual mark). */
+export function effectiveLastAutoPaymentDate(debt, today = new Date()) {
+  const last = debt.last_auto_payment_date
+  if (!last) return null
+  const parsed = parseLocalDate(last)
+  if (!parsed || parsed > startOfDay(today)) return null
+  return last
+}
+
+/** Next due date on/after today (this month if still upcoming, else next month). */
+export function nextUpcomingDueDate(debt, today = new Date()) {
+  const dueDay = toNumber(debt.payment_due_day)
+  if (dueDay < 1 || dueDay > 31) return null
+  const dueThisMonth = dueDateInMonth(today.getFullYear(), today.getMonth(), dueDay)
+  if (startOfDay(dueThisMonth) >= startOfDay(today)) return dueThisMonth
+  const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1)
+  return dueDateInMonth(nextMonth.getFullYear(), nextMonth.getMonth(), dueDay)
+}
 
 const MAX_CATCHUP_MONTHS = 60
 
@@ -9,10 +28,14 @@ export function dueDateInMonth(year, monthIndex, dueDay) {
   return new Date(year, monthIndex, day)
 }
 
-/** First unpaid due date on/after debt creation, not after today. */
+/** First unpaid due date on/after plan start, not after today. */
 export function firstEligibleDueDate(debt, dueDay, today = new Date()) {
-  const created = debt.created_at ? new Date(debt.created_at) : today
-  const start = new Date(created.getFullYear(), created.getMonth(), created.getDate())
+  const planStart = debt.first_payment_date
+    ? parseLocalDate(debt.first_payment_date)
+    : debt.created_at
+      ? startOfDay(new Date(debt.created_at))
+      : startOfDay(today)
+  const start = planStart || startOfDay(today)
   let cursor = new Date(start.getFullYear(), start.getMonth(), 1)
 
   while (cursor <= today) {
@@ -66,7 +89,7 @@ export function planDebtAutoPayments(debt, today = new Date()) {
 
   const working = { ...debt }
   const plans = []
-  let lastAuto = debt.last_auto_payment_date || null
+  let lastAuto = effectiveLastAutoPaymentDate(debt, today)
   let guard = 0
 
   while (guard < MAX_CATCHUP_MONTHS) {
@@ -75,7 +98,7 @@ export function planDebtAutoPayments(debt, today = new Date()) {
 
     const nextDue = lastAuto
       ? nextDueAfter(lastAuto, dueDay, today)
-      : firstEligibleDueDate(debt, dueDay, today)
+      : firstEligibleDueDate(working, dueDay, today)
 
     if (!nextDue) break
 
@@ -160,4 +183,70 @@ export async function applyAutomaticDebtPayments(supabase, debts = [], userId) {
     payments,
     schemaMissing: false,
   }
+}
+
+/** Pending monthly installments not yet applied (for UI badge). */
+export function countPendingDebtInstallments(debt, today = new Date()) {
+  return planDebtAutoPayments(debt, today).length
+}
+
+export function sumPendingDebtInstallments(debts = [], today = new Date()) {
+  return debts.reduce((sum, debt) => sum + countPendingDebtInstallments(debt, today), 0)
+}
+
+export function formatDebtDate(dateIso, locale = 'ro-RO') {
+  const parsed = parseLocalDate(dateIso)
+  if (!parsed) return dateIso || ''
+  return parsed.toLocaleDateString(locale, { day: '2-digit', month: '2-digit', year: 'numeric' })
+}
+
+/**
+ * Mark which due month was covered (manual monthly pay or auto).
+ * Pays early: marks this month's due so auto does not double-charge after due day.
+ */
+export function installmentMonthMarker(debt, today = new Date()) {
+  const dueDay = toNumber(debt.payment_due_day)
+  if (dueDay < 1 || dueDay > 31) return {}
+
+  const debtForPlan = {
+    ...debt,
+    last_auto_payment_date: effectiveLastAutoPaymentDate(debt, today),
+  }
+  const plans = planDebtAutoPayments(debtForPlan, today)
+  if (plans.length > 0) {
+    return { last_auto_payment_date: plans[0].dueDateIso }
+  }
+
+  const dueThisMonth = dueDateInMonth(today.getFullYear(), today.getMonth(), dueDay)
+  if (startOfDay(today) >= startOfDay(dueThisMonth)) {
+    const last = effectiveLastAutoPaymentDate(debt, today)
+    if (!last || dueThisMonth > parseLocalDate(last)) {
+      return { last_auto_payment_date: isoDate(dueThisMonth) }
+    }
+    return {}
+  }
+
+  const prevMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1)
+  const duePrev = dueDateInMonth(prevMonth.getFullYear(), prevMonth.getMonth(), dueDay)
+  const last = effectiveLastAutoPaymentDate(debt, today)
+  if (!last || duePrev > parseLocalDate(last)) {
+    return { last_auto_payment_date: isoDate(duePrev) }
+  }
+  return {}
+}
+
+/** Apply a manual payment; optionally treat as one monthly installment (updates last_auto_payment_date). */
+export function buildManualDebtPaymentPatch(debt, amount, options = {}) {
+  const installment = Math.max(0, toNumber(amount))
+  if (installment <= 0) return null
+
+  const totalLeft = toNumber(debt.remaining_balance) + toNumber(debt.final_payment)
+  const applied = Math.min(installment, totalLeft)
+  if (applied <= 0) return null
+
+  const patch = {
+    ...applyDebtInstallment(debt, applied),
+    ...(options.countAsMonthlyInstallment ? installmentMonthMarker(debt) : {}),
+  }
+  return patch
 }

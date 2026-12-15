@@ -10,6 +10,7 @@ import { PaymentCalendar } from './components/PaymentCalendar'
 import { Insights } from './components/Insights'
 import { AIActionPanel } from './components/AIActionPanel'
 import { KidsZone } from './components/KidsZone'
+import { DebtPaymentControls } from './components/DebtPaymentControls'
 import { DashboardFamily } from './components/DashboardFamily'
 import { FamilyPayments } from './components/FamilyPayments'
 import { FamilyFood } from './components/FamilyFood'
@@ -18,8 +19,26 @@ import { SmartShopping } from './components/SmartShopping'
 import { inferOfferCategory, normalizeOfferPayload, normalizeProduct } from './lib/shoppingHelpers'
 import { categories, debtCategories, dictionary, languages, makeTranslator } from './i18n'
 import { calculateSummary, debtRemainingTotal, expenseKind, formatMoney, isoDate, toNumber, variableBudgetStats } from './lib/finance'
-import { applyAutomaticDebtPayments } from './lib/debtAutoPay'
-import { computeLatestPeriodStats, isMeterReset } from './lib/utilityHelpers'
+import {
+  applyAutomaticDebtPayments,
+  buildManualDebtPaymentPatch,
+  countPendingDebtInstallments,
+  formatDebtDate,
+  nextUpcomingDueDate,
+  sumPendingDebtInstallments,
+  effectiveLastAutoPaymentDate,
+} from './lib/debtAutoPay'
+import {
+  autoPaymentRowsFromSteps,
+  buildDebtPaymentRow,
+  debtBalanceMismatch,
+  debtPaidSummary,
+  formatDebtProgressLine,
+  syncDebtBalancesFromPayments,
+  debtUsesSchedule,
+} from './lib/debtPayments'
+import { missingSchedulePaymentSlots, prepareDebtSaveFields } from './lib/debtSchedule'
+import { computeAnnualUtilityTotals, computeLatestPeriodStats, isMeterReset } from './lib/utilityHelpers'
 import { buildInsights } from './lib/insights'
 import { hasSupabaseConfig, supabase } from './supabaseClient'
 const defaultSettings = {
@@ -39,7 +58,7 @@ const defaultSettings = {
 
 // const navItems = ['dashboard', 'journal', 'shopping', 'workAbsence', 'accounts', 'incomes', 'expenses', 'debts', 'calendar', 'insights', 'aiActions', 'kids']
 
-const BUILD_LABEL = 'KlarBudget build 2026-06-26b — loading fix'
+const BUILD_LABEL = 'KlarBudget build 2026-11-08 — acumulat anual utilități'
 
 function App() {
   const { motion, cycleMotion } = useMotionSettings()
@@ -74,6 +93,7 @@ function App() {
   const [accounts, setAccounts] = useState([])
   const [accountSnapshots, setAccountSnapshots] = useState([])
   const [paymentStatuses, setPaymentStatuses] = useState([])
+  const [debtPaymentLog, setDebtPaymentLog] = useState([])
   const [journalEntries, setJournalEntries] = useState([])
   const [dailyClosures, setDailyClosures] = useState([])
   const [journalSchemaReady, setJournalSchemaReady] = useState(true)
@@ -95,6 +115,7 @@ function App() {
   const [notice, setNotice] = useState('')
   const [expenseFilters, setExpenseFilters] = useState({ search: '', category: 'all', type: 'all', sort: 'date' })
   const [debtSort, setDebtSort] = useState('priority')
+  const [debtAutoSchemaMissing, setDebtAutoSchemaMissing] = useState(false)
   const [shoppingTab, setShoppingTab] = useState('import')
   const [offerPreview, setOfferPreview] = useState([])
   // eslint-disable-next-line no-unused-vars
@@ -186,12 +207,13 @@ function App() {
     setLoading(true)
 
     try {
-    const [profileRes, incomesRes, expensesRes, debtsRes, paymentsRes, settingsRes, accountsRes, snapshotsRes, journalRes, closuresRes, workAbsencesRes, shoppingListRes, offersRes, storesRes, sourcesRes, priceHistoryRes, receiptsRes, receiptItemsRes, utilityReadingsRes, pantryRes] = await Promise.all([
+    const [profileRes, incomesRes, expensesRes, debtsRes, paymentsRes, debtPayLogRes, settingsRes, accountsRes, snapshotsRes, journalRes, closuresRes, workAbsencesRes, shoppingListRes, offersRes, storesRes, sourcesRes, priceHistoryRes, receiptsRes, receiptItemsRes, utilityReadingsRes, pantryRes] = await Promise.all([
       supabase.from('kb_profiles').select('*').eq('id', user.id).maybeSingle(),
       supabase.from('kb_incomes').select('*').eq('user_id', familyOwnerId).order('created_at', { ascending: false }),
       supabase.from('kb_expenses').select('*').eq('user_id', familyOwnerId).order('created_at', { ascending: false }),
       supabase.from('kb_debts').select('*').eq('user_id', familyOwnerId).order('priority', { ascending: true }),
       supabase.from('kb_payment_status').select('*').eq('user_id', familyOwnerId).order('due_date', { ascending: true }),
+      supabase.from('kb_payments').select('*').eq('user_id', familyOwnerId).eq('payment_type', 'debt').order('payment_date', { ascending: false }),
       supabase.from('kb_settings').select('*').eq('user_id', familyOwnerId).maybeSingle(),
       supabase.from('kb_accounts').select('*').eq('user_id', familyOwnerId).order('updated_at', { ascending: false }),
       supabase.from('kb_account_snapshots').select('*').eq('user_id', familyOwnerId).order('snapshot_date', { ascending: false }),
@@ -246,6 +268,7 @@ function App() {
 
     let debtsData = debtsRes.data || []
     const autoPay = await applyAutomaticDebtPayments(supabase, debtsData, familyOwnerId)
+    setDebtAutoSchemaMissing(Boolean(autoPay.schemaMissing))
     if (autoPay.schemaMissing) {
       console.warn('Debt auto-pay: run KB_MIGRATION_DEBT_AUTO_PAY.sql in Supabase')
     } else if (autoPay.updated) {
@@ -254,11 +277,26 @@ function App() {
       setNotice(count === 1
         ? dictionary[language]?.debtAutoPayAppliedOne || 'S-a aplicat 1 rată automat la datorii.'
         : (dictionary[language]?.debtAutoPayApplied || 'S-au aplicat {count} rate automat la datorii.').replace('{count}', String(count)))
+      if (autoPay.payments?.length) {
+        const rows = autoPaymentRowsFromSteps(autoPay.payments, familyOwnerId)
+        const { error: logError } = await supabase.from('kb_payments').insert(rows)
+        if (logError) console.warn('debt payment log insert failed', logError.message)
+      }
+    }
+
+    let debtLogData = debtPayLogRes.data || []
+    if (autoPay.updated && autoPay.payments?.length) {
+      const refreshedLog = await supabase
+        .from('kb_payments')
+        .select('*')
+        .eq('user_id', familyOwnerId)
+        .eq('payment_type', 'debt')
+        .order('payment_date', { ascending: false })
+      if (!refreshedLog.error) debtLogData = refreshedLog.data || debtLogData
     }
 
     setIncomes(incomesRes.data || [])
     setExpenses(expensesRes.data || [])
-    setDebts(debtsData)
     setPaymentStatuses(paymentsRes.data || [])
     setAccounts(accountsRes.data || [])
     setAccountSnapshots(snapshotsRes.data || [])
@@ -278,6 +316,15 @@ function App() {
     setUtilityReadings(utilityReadingsRes.data || [])
     setUtilitySchemaReady(!utilityReadingsRes.error)
     setPantryItems(pantryRes?.data || [])
+    await syncDebtScheduleForAll(debtsData, debtLogData)
+    const [debtsRefresh, logRefresh] = await Promise.all([
+      supabase.from('kb_debts').select('*').eq('user_id', familyOwnerId).order('priority', { ascending: true }),
+      supabase.from('kb_payments').select('*').eq('user_id', familyOwnerId).eq('payment_type', 'debt').order('payment_date', { ascending: false }),
+    ])
+    if (!debtsRefresh.error && debtsRefresh.data) debtsData = debtsRefresh.data
+    if (!logRefresh.error && logRefresh.data) debtLogData = logRefresh.data
+    setDebts(debtsData)
+    setDebtPaymentLog(debtLogData)
     } catch (error) {
       console.error('loadData failed', error)
       setNotice(dictionary[language]?.loadDataFailed || 'Nu s-au putut încărca datele. Reîncarcă pagina.')
@@ -361,16 +408,63 @@ function App() {
     if (error) setAuthError(error.message)
   }
 
+  const syncDebtScheduleForDebt = async (debt, logRows = debtPaymentLog) => {
+    if (!debt?.id || !debtUsesSchedule(debt)) return
+    const rows = logRows.filter((row) => row.debt_id === debt.id)
+    const missing = missingSchedulePaymentSlots(debt, rows, new Date())
+    if (missing.length) {
+      const inserts = missing.map((slot) => buildDebtPaymentRow(debt, slot.amount, slot.payment_date, dbUserId, 'schedule'))
+      const { error: insertError } = await supabase.from('kb_payments').insert(inserts)
+      if (insertError) {
+        console.warn('debt schedule insert failed', insertError.message)
+        return
+      }
+    }
+    const { data: freshRows, error: fetchError } = await supabase
+      .from('kb_payments')
+      .select('*')
+      .eq('user_id', dbUserId)
+      .eq('debt_id', debt.id)
+      .eq('payment_type', 'debt')
+    if (fetchError) {
+      setNotice(t('saveError'))
+      window.alert(fetchError.message)
+      return
+    }
+    const patch = syncDebtBalancesFromPayments(debt, freshRows || [])
+    await supabase.from('kb_debts').update(patch).eq('id', debt.id).eq('user_id', dbUserId)
+  }
+
+  const syncDebtScheduleForAll = async (debtsList, logRows) => {
+    const active = (debtsList || []).filter((debt) => debt.status === 'active' && debtUsesSchedule(debt))
+    await Promise.all(active.map((debt) => syncDebtScheduleForDebt(debt, logRows)))
+  }
+
   const saveRow = async (table, payload, currentItem = null) => {
-    const prepared = preparePayload(payload)
+    let prepared = preparePayload(payload)
+    if (table === 'kb_debts') {
+      prepared = prepareDebtSaveFields(prepared)
+      if (!currentItem) {
+        prepared.initial_final_payment = prepared.final_payment ?? 0
+      }
+      if (!toNumber(prepared.starting_total)) {
+        prepared.starting_total = toNumber(prepared.remaining_balance) + toNumber(prepared.final_payment)
+      }
+      if (!toNumber(prepared.initial_amount) && toNumber(prepared.starting_total)) {
+        prepared.initial_amount = Math.max(0, toNumber(prepared.starting_total) - toNumber(prepared.final_payment))
+      }
+    }
     const query = currentItem
-      ? supabase.from(table).update(prepared).eq('id', currentItem.id).eq('user_id', dbUserId)
-      : supabase.from(table).insert({ ...prepared, user_id: dbUserId })
-    const { error } = await query
+      ? supabase.from(table).update(prepared).eq('id', currentItem.id).eq('user_id', dbUserId).select().single()
+      : supabase.from(table).insert({ ...prepared, user_id: dbUserId }).select().single()
+    const { data: saved, error } = await query
     if (error) {
       setNotice(t('saveError'))
       window.alert(error.message)
       return
+    }
+    if (table === 'kb_debts' && saved) {
+      await syncDebtScheduleForDebt(saved)
     }
     setEditing({ incomes: null, expenses: null, debts: null, accounts: null })
     setFormOpen({ incomes: false, expenses: false, debts: false, accounts: false })
@@ -390,6 +484,130 @@ function App() {
       setNotice(t('deletedSuccess'))
       loadData()
     }
+  }
+
+  const recordDebtPayment = async (debt, amount, { countAsMonthlyInstallment = false } = {}) => {
+    const patch = buildManualDebtPaymentPatch(debt, amount, { countAsMonthlyInstallment })
+    if (!patch) {
+      setNotice(t('debtPaymentNothingToApply'))
+      return
+    }
+    const { error } = await supabase
+      .from('kb_debts')
+      .update(patch)
+      .eq('id', debt.id)
+      .eq('user_id', dbUserId)
+    if (error) {
+      setNotice(t('saveError'))
+      window.alert(error.message)
+      return
+    }
+    const paymentDate = patch.last_auto_payment_date || isoDate(new Date())
+    const appliedAmount = Math.min(toNumber(amount), debtRemainingTotal(debt))
+    const logRow = buildDebtPaymentRow(debt, appliedAmount, paymentDate, dbUserId, countAsMonthlyInstallment ? 'manual-month' : 'manual')
+    await supabase.from('kb_payments').insert(logRow)
+
+    const payLocale = language === 'de' ? 'de-DE' : 'ro-RO'
+    setNotice(
+      (t('debtPaymentRecorded') || 'Plată înregistrată: {amount}')
+        .replace('{amount}', formatMoney(appliedAmount, currency, payLocale)),
+    )
+    loadData()
+  }
+
+  const syncDebtSchedule = async (debt) => {
+    await syncDebtScheduleForDebt(debt)
+    setNotice(t('debtPaymentResyncDone'))
+    loadData()
+  }
+
+  const saveDebtScheduleMonth = async (debt, row, amount) => {
+    if (row.persisted && row.id) {
+      await updateDebtPaymentLogEntry({ id: row.id, debt_id: debt.id }, { amount })
+      return
+    }
+    await addDebtPaymentLogEntry(debt, amount, row.payment_date)
+  }
+
+  const resyncDebtFromLog = async (debt) => {
+    const { data: rows, error: fetchError } = await supabase
+      .from('kb_payments')
+      .select('*')
+      .eq('user_id', dbUserId)
+      .eq('debt_id', debt.id)
+      .eq('payment_type', 'debt')
+    if (fetchError) {
+      setNotice(t('saveError'))
+      window.alert(fetchError.message)
+      return
+    }
+    const patch = syncDebtBalancesFromPayments(debt, rows || [])
+    const { error } = await supabase.from('kb_debts').update(patch).eq('id', debt.id).eq('user_id', dbUserId)
+    if (error) {
+      setNotice(t('saveError'))
+      window.alert(error.message)
+      return
+    }
+    setNotice(t('debtPaymentResyncDone'))
+    loadData()
+  }
+
+  const addDebtPaymentLogEntry = async (debt, amount, paymentDate) => {
+    const row = buildDebtPaymentRow(debt, amount, paymentDate, dbUserId, 'manual-edit')
+    const { error } = await supabase.from('kb_payments').insert(row)
+    if (error) {
+      setNotice(t('saveError'))
+      window.alert(error.message)
+      return
+    }
+    await resyncDebtFromLog(debt)
+  }
+
+  const updateDebtPaymentLogEntry = async (row, changes) => {
+    const { error } = await supabase.from('kb_payments').update(changes).eq('id', row.id).eq('user_id', dbUserId)
+    if (error) {
+      setNotice(t('saveError'))
+      window.alert(error.message)
+      return
+    }
+    const debt = debts.find((item) => item.id === row.debt_id)
+    if (debt) await resyncDebtFromLog(debt)
+    else loadData()
+  }
+
+  const deleteDebtPaymentLogEntry = async (row) => {
+    const { error } = await supabase.from('kb_payments').delete().eq('id', row.id).eq('user_id', dbUserId)
+    if (error) {
+      setNotice(t('saveError'))
+      window.alert(error.message)
+      return
+    }
+    const debt = debts.find((item) => item.id === row.debt_id)
+    if (debt) await resyncDebtFromLog(debt)
+    else loadData()
+  }
+
+  const applyPendingDebtPayments = async () => {
+    const autoPay = await applyAutomaticDebtPayments(supabase, debts, dbUserId)
+    setDebtAutoSchemaMissing(Boolean(autoPay.schemaMissing))
+    if (autoPay.schemaMissing) {
+      setNotice(t('debtAutoSchemaMissing'))
+      return
+    }
+    if (!autoPay.updated) {
+      setNotice(t('debtNoPendingApply'))
+      return
+    }
+    if (autoPay.payments?.length) {
+      const rows = autoPaymentRowsFromSteps(autoPay.payments, dbUserId)
+      await supabase.from('kb_payments').insert(rows)
+    }
+    setDebts(autoPay.debts)
+    const count = autoPay.appliedCount
+    setNotice(count === 1
+      ? t('debtAutoPayAppliedOne')
+      : t('debtAutoPayApplied').replace('{count}', String(count)))
+    loadData()
   }
 
   const saveAccount = async (payload, currentItem = null) => {
@@ -818,6 +1036,8 @@ function App() {
       if (expenseFilters.sort === 'name') return String(a.name).localeCompare(String(b.name), language)
       return String(a.due_date || '').localeCompare(String(b.due_date || ''))
     })
+  const pendingDebtInstallments = useMemo(() => sumPendingDebtInstallments(debts), [debts])
+
   const sortedDebts = [...debts].sort((a, b) => {
     if (debtSort === 'balance') return toNumber(a.remaining_balance) - toNumber(b.remaining_balance)
     if (debtSort === 'interest') return toNumber(b.interest_rate) - toNumber(a.interest_rate)
@@ -1397,6 +1617,17 @@ function App() {
         )}
         {view === 'debts' && (
           <>
+            {debtAutoSchemaMissing && (
+              <div className="notice danger">{t('debtAutoSchemaMissing')}</div>
+            )}
+            {pendingDebtInstallments > 0 && (
+              <div className="notice">
+                {(t('debtPendingBanner') || '{count} rate restante').replace('{count}', String(pendingDebtInstallments))}
+                <button type="button" className="secondary small" style={{ marginLeft: '0.6rem' }} onClick={applyPendingDebtPayments}>
+                  {t('debtApplyPending')}
+                </button>
+              </div>
+            )}
             <section className="section">
               <div className="section-title">
                 <h2>{t('debts')}</h2>
@@ -1414,6 +1645,9 @@ function App() {
               <DebtForm
                 t={t}
                 initialItem={editing.debts}
+                paymentLog={editing.debts ? debtPaymentLog : []}
+                currency={currency}
+                locale={locale}
                 onCancel={() => {
                   setEditing((current) => ({ ...current, debts: null }))
                   setFormOpen((current) => ({ ...current, debts: false }))
@@ -1429,10 +1663,45 @@ function App() {
               emptyText={t('noData')}
               editText={t('edit')}
               deleteText={t('delete')}
+              renderMainAmount={(item) => formatMoney(debtPaidSummary(item, debtPaymentLog).left, currency, locale)}
+              renderSubAmount={(item) => {
+                const pending = item.status === 'active' ? countPendingDebtInstallments(item) : 0
+                const summary = debtPaidSummary(item, debtPaymentLog)
+                const parts = [formatDebtProgressLine(item, debtPaymentLog, currency, locale, t)]
+                if (toNumber(item.starting_total) > 0) {
+                  parts.push(`${t('debtStartingTotalShort')}: ${formatMoney(item.starting_total, currency, locale)}`)
+                }
+                if (debtBalanceMismatch(item, debtPaymentLog)) {
+                  parts.push(t('debtBalanceMismatchHint'))
+                }
+                const totalLeft = summary.left
+                const monthly = toNumber(item.monthly_payment)
+                if (toNumber(item.final_payment) > 0) {
+                  parts.push(`${t('remainingBalance')}: ${formatMoney(item.remaining_balance, currency, locale)}`)
+                }
+                if (pending > 0) {
+                  const deduct = Math.min(monthly * pending, totalLeft)
+                  parts.push(
+                    (t('debtPendingPreview') || 'După {count} rate: ~{amount}')
+                      .replace('{count}', String(pending))
+                      .replace('{amount}', formatMoney(Math.max(0, totalLeft - deduct), currency, locale)),
+                  )
+                } else {
+                  const nextDue = nextUpcomingDueDate(item)
+                  if (nextDue) {
+                    parts.push(`${t('debtNextDue')}: ${formatDebtDate(isoDate(nextDue), locale)}`)
+                  }
+                  const last = effectiveLastAutoPaymentDate(item)
+                  if (last) {
+                    parts.push(`${t('debtLastInstallment')}: ${formatDebtDate(last, locale)}`)
+                  }
+                }
+                return parts.length ? parts.join(' · ') : null
+              }}
               renderMeta={(item) => {
                 const category = debtCategories.find(([value]) => value === item.debt_category)?.[1] ?? item.debt_category ?? '-'
                 const paidPercent = toNumber(item.initial_amount) > 0 ? Math.round(((toNumber(item.initial_amount) - toNumber(item.remaining_balance)) / toNumber(item.initial_amount)) * 100) : 0
-                const finalPaymentText = toNumber(item.final_payment) > 0 ? ` - ${t('finalPayment')}: ${formatMoney(item.final_payment, currency, locale)} - ${t('totalToPay')}: ${formatMoney(debtRemainingTotal(item), currency, locale)}` : ''
+                const finalPaymentText = toNumber(item.final_payment) > 0 ? ` - ${t('finalPayment')}: ${formatMoney(item.final_payment, currency, locale)}` : ''
                 const dueDayText = item.payment_due_day ? ` - ${t('debtMonthlyDueDayShort')} ${item.payment_due_day}` : ''
                 return `${category} - ${t(item.status)} - ${item.interest_rate || 0}% - ${t('monthlyPayment')}: ${item.monthly_payment || 0}${dueDayText}${finalPaymentText} - ${Math.max(0, paidPercent)}%`
               }}
@@ -1441,7 +1710,21 @@ function App() {
                 setFormOpen((current) => ({ ...current, debts: true }))
               }}
               onDelete={(item) => deleteRow('kb_debts', item)}
-              renderActions={(item) => toNumber(item.monthly_payment) <= 0 ? <span className="badge danger">{t('noMonthlyPayment')}</span> : null}
+              renderActions={(item) => (
+                item.status === 'active' ? (
+                  <DebtPaymentControls
+                    item={item}
+                    t={t}
+                    currency={currency}
+                    locale={locale}
+                    payments={debtPaymentLog}
+                    onPay={recordDebtPayment}
+                    onSaveScheduleMonth={saveDebtScheduleMonth}
+                    onDeletePaymentLog={deleteDebtPaymentLogEntry}
+                    onSyncSchedule={syncDebtSchedule}
+                  />
+                ) : null
+              )}
             />
           </>
         )}
@@ -1803,6 +2086,10 @@ function UtilityReadings({ readings, currency, editing, formOpen, language, loca
   const gasData = getUtilityData('gas');
   const electricityData = getUtilityData('electricity');
   const waterData = getUtilityData('water');
+  const annualTotals = useMemo(
+    () => computeAnnualUtilityTotals(readings, settings, new Date()),
+    [readings, settings],
+  );
 
   const configs = {
     gas: {
@@ -2219,6 +2506,115 @@ function UtilityReadings({ readings, currency, editing, formOpen, language, loca
 
   const elecTitle = language === 'ro' ? 'Curent' : 'Strom';
 
+  const annualTiles = [
+    { type: 'electricity', title: elecTitle, icon: '⚡', ...annualTotals.byType.electricity },
+    { type: 'gas', title: t('gas'), icon: '🔥', ...annualTotals.byType.gas },
+    { type: 'water', title: t('water'), icon: '💧', ...annualTotals.byType.water },
+  ];
+
+  const renderAnnualSummary = () => (
+    <section
+      className="utility-annual-summary"
+      style={{
+        marginTop: '1.5rem',
+        marginBottom: '0.25rem',
+        background: 'linear-gradient(135deg, #f8faf8 0%, #eef5f0 48%, #e8f0ff 100%)',
+        borderRadius: '20px',
+        border: '1px solid #d5e3d8',
+        boxShadow: '0 8px 28px rgba(23, 70, 60, 0.08)',
+        overflow: 'hidden',
+      }}
+    >
+      <div style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '0.75rem',
+        padding: '1.1rem 1.35rem',
+        background: 'linear-gradient(90deg, rgba(23,70,60,0.08) 0%, rgba(59,130,246,0.06) 100%)',
+        borderBottom: '1px solid rgba(23,70,60,0.08)',
+      }}>
+        <div>
+          <p style={{ margin: 0, fontSize: '0.72rem', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', color: '#5f7268' }}>
+            📅 {(t('utilityAnnualTitle') || 'Acumulat în {year}').replace('{year}', String(annualTotals.year))}
+          </p>
+          <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: '#6b7280' }}>{t('utilityAnnualHint')}</p>
+        </div>
+        <div style={{
+          background: '#17463c',
+          color: '#fff',
+          borderRadius: '14px',
+          padding: '0.55rem 1rem',
+          fontWeight: 800,
+          fontSize: '0.95rem',
+          boxShadow: '0 4px 14px rgba(23,70,60,0.25)',
+        }}>
+          {(t('utilityAnnualTotal') || 'Total')}: {formatMoney(annualTotals.grandTotalCost, currency, locale)}
+        </div>
+      </div>
+
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+        gap: '1rem',
+        padding: '1.25rem 1.35rem 1.4rem',
+      }}>
+        {annualTiles.map((tile) => {
+          const cfg = configs[tile.type]
+          const hasData = tile.consumption > 0 || tile.cost > 0
+          return (
+            <div
+              key={tile.type}
+              style={{
+                background: '#fff',
+                borderRadius: '16px',
+                border: `1px solid ${cfg.borderColor}`,
+                padding: '1rem 1.1rem',
+                boxShadow: `0 4px 18px ${cfg.glowColor}`,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.65rem' }}>
+                <span style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 10,
+                  background: cfg.gradientSoft,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '1.15rem',
+                }}
+                >
+                  {tile.icon}
+                </span>
+                <strong style={{ color: cfg.accentDark, fontSize: '0.95rem' }}>{tile.title}</strong>
+              </div>
+              {hasData ? (
+                <>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#15231f', lineHeight: 1.2 }}>
+                    {formatCalculatedVal(tile.consumption)}{' '}
+                    <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#6b7280' }}>{tile.unit}</span>
+                  </div>
+                  <div style={{ marginTop: '0.35rem', fontSize: '0.88rem', fontWeight: 700, color: cfg.accentColor }}>
+                    ≈ {formatMoney(tile.cost, currency, locale)}
+                  </div>
+                  {tile.periods > 0 && (
+                    <div style={{ marginTop: '0.25rem', fontSize: '0.72rem', color: '#9ca3af' }}>
+                      {(t('utilityAnnualPeriods') || '{count} perioade').replace('{count}', String(tile.periods))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p style={{ margin: 0, fontSize: '0.82rem', color: '#9ca3af' }}>{t('utilityAnnualNoData')}</p>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  );
+
   return (
     <>
       {/* Page Header */}
@@ -2327,6 +2723,8 @@ function UtilityReadings({ readings, currency, editing, formOpen, language, loca
           />
         </div>
       )}
+
+      {renderAnnualSummary()}
 
       {/* 3 Main Cards */}
       <div style={{
@@ -2731,8 +3129,8 @@ function AccountLists({ accounts, currency, language, locale, t, onDelete, onEdi
 }
 
 function preparePayload(payload) {
-  const numberFields = ['amount', 'initial_amount', 'remaining_balance', 'final_payment', 'monthly_payment', 'interest_rate', 'current_balance', 'overdraft_limit', 'overdraft_interest', 'quantity', 'unit_price', 'desired_quantity', 'price', 'old_price', 'discount_percent', 'distance_km', 'fuel_cost_estimate']
-  const dateFields = ['occurrence_date', 'due_date', 'estimated_end_date', 'entry_date', 'valid_from', 'valid_until']
+  const numberFields = ['amount', 'starting_total', 'initial_amount', 'remaining_balance', 'final_payment', 'monthly_payment', 'interest_rate', 'current_balance', 'overdraft_limit', 'overdraft_interest', 'quantity', 'unit_price', 'desired_quantity', 'price', 'old_price', 'discount_percent', 'distance_km', 'fuel_cost_estimate']
+  const dateFields = ['occurrence_date', 'due_date', 'estimated_end_date', 'first_payment_date', 'entry_date', 'valid_from', 'valid_until']
   const result = { ...payload }
 
   if ('priority' in result) {
