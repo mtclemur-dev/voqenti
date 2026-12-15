@@ -6,7 +6,8 @@ const ICE_CODES = new Set([56, 57, 66, 67])
 
 export const WINTER_PLACES = [
   { name: 'Jena', latitude: 50.9309, longitude: 11.5701 },
-  { name: 'Erfurt', latitude: 50.9848, longitude: 11.0299 },
+  { name: 'Weimar', latitude: 50.9803, longitude: 11.32903 },
+  { name: 'Eisenberg', latitude: 50.9686, longitude: 11.90207 },
 ]
 
 export function hourKind({ temperature, precipitation, snowfall, code }) {
