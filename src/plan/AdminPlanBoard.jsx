@@ -24,6 +24,7 @@ import {
   workerInitials,
 } from './planUtils'
 import { serviceIsHourly, serviceLabel, serviceOf, splitHourlyNote } from './objectServices'
+import WinterStrip from './WinterStrip'
 
 const TONE = {
   open: 'bg-cyan-400',
@@ -289,6 +290,8 @@ export default function AdminPlanBoard({
           </button>
         )}
       </div>
+
+      <WinterStrip t={t} language={language} />
 
       <div className="grid grid-cols-3 gap-2 sm:gap-3">
         {[
