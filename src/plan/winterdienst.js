@@ -10,21 +10,28 @@ export const WINTER_PLACES = [
   { name: 'Eisenberg', latitude: 50.9686, longitude: 11.90207 },
 ]
 
-export function hourKind({ temperature, precipitation, snowfall, code }) {
+const WINTER_ALERT = /schnee|glätte|glaette|glatteis|eisregen|verwehung/i
+
+export function hourKind({ temperature, precipitation, snowfall, code, condition }) {
+  const named = String(condition || '')
+  if (named === 'snow') return 'snow'
+  if (named === 'sleet') return 'ice'
   const snow = Number(snowfall) || 0
   const rain = Number(precipitation) || 0
   const temp = Number(temperature)
   const weather = Number(code)
-  if (SNOW_CODES.has(weather) || snow >= 0.1) return 'snow'
+  if (SNOW_CODES.has(weather) || snow >= 0.2) return 'snow'
   if (ICE_CODES.has(weather)) return 'ice'
-  if (Number.isFinite(temp) && temp <= 0 && rain >= 0.2) return 'ice'
+  if (Number.isFinite(temp) && temp <= 0 && rain >= 0.5) return 'ice'
   return ''
 }
 
 function keepWindow(window) {
-  if (window.kinds.has('snow')) return true
-  if (window.iceCode) return true
-  return window.hours >= 2
+  if (window.official) return true
+  if (window.sleet) return true
+  if (window.kinds.has('snow') && (window.hours >= 2 || window.precip >= 1)) return true
+  if (window.kinds.has('ice') && window.hours >= 2 && window.precip >= 0.5) return true
+  return false
 }
 
 export function windowsFromHourly(hourly, now, horizonHours = 48) {
@@ -36,14 +43,23 @@ export function windowsFromHourly(hourly, now, horizonHours = 48) {
     const at = DateTime.fromISO(times[index], { zone: ZONE })
     if (!at.isValid || at < start.minus({ hours: 1 }) || at > end) continue
     const code = Number(hourly.weather_code?.[index])
+    const precipitation = Number(hourly.precipitation?.[index]) || 0
+    const condition = hourly.condition?.[index]
     const kind = hourKind({
       temperature: hourly.temperature_2m?.[index],
-      precipitation: hourly.precipitation?.[index],
+      precipitation,
       snowfall: hourly.snowfall?.[index],
       code,
+      condition,
     })
     if (!kind) continue
-    hits.push({ at, kind, iceCode: ICE_CODES.has(code) })
+    hits.push({
+      at,
+      kind,
+      iceCode: ICE_CODES.has(code),
+      sleet: condition === 'sleet' || ICE_CODES.has(code),
+      precip: precipitation,
+    })
   }
   const windows = []
   for (const hit of hits) {
@@ -53,6 +69,8 @@ export function windowsFromHourly(hourly, now, horizonHours = 48) {
       last.kinds.add(hit.kind)
       last.hours += 1
       last.iceCode = last.iceCode || hit.iceCode
+      last.sleet = last.sleet || hit.sleet
+      last.precip += hit.precip
       continue
     }
     windows.push({
@@ -61,6 +79,9 @@ export function windowsFromHourly(hourly, now, horizonHours = 48) {
       kinds: new Set([hit.kind]),
       hours: 1,
       iceCode: hit.iceCode,
+      sleet: hit.sleet,
+      precip: hit.precip,
+      official: false,
     })
   }
   return windows.filter(keepWindow)
@@ -81,6 +102,7 @@ export function clusterWindows(placeWindows) {
     if (last && overlaps(last, row)) {
       if (row.start < last.start) last.start = row.start
       if (row.end > last.end) last.end = row.end
+      last.official = last.official || Boolean(row.official)
       for (const kind of row.kinds) last.kinds.add(kind)
       for (const name of row.places) {
         if (!last.places.includes(name)) last.places.push(name)
@@ -92,6 +114,7 @@ export function clusterWindows(placeWindows) {
       end: row.end,
       kinds: new Set(row.kinds),
       places: [...row.places],
+      official: Boolean(row.official),
     })
   }
   return clusters.slice(0, 2)
@@ -128,7 +151,7 @@ export function winterCopy(placeWindows, now, t, language) {
   const first = clusters[0]
   const started = first.start <= now
   const soon = first.start <= now.plus({ hours: 6 })
-  const key = started ? 'winterNow' : soon ? 'winterSoon' : 'winterLater'
+  const key = first.official ? 'winterAlert' : started ? 'winterNow' : soon ? 'winterSoon' : 'winterLater'
   const headline = t(key)
     .replace('{what}', whatLabel(first.kinds, t))
     .replace('{place}', first.places.join(' · '))
@@ -156,24 +179,73 @@ export function clearWinterCache() {
   cached = null
 }
 
+function alertWindow(alert, now) {
+  const text = `${alert?.event_de || ''} ${alert?.headline_de || ''} ${alert?.event_en || ''}`
+  if (!WINTER_ALERT.test(text)) return null
+  const start = DateTime.fromISO(alert.onset || alert.effective, { zone: ZONE })
+  const end = DateTime.fromISO(alert.expires, { zone: ZONE })
+  if (!start.isValid || !end.isValid || end <= now || start > now.plus({ hours: 48 })) return null
+  const ice = /glätte|glaette|glatteis|eisregen/i.test(text)
+  const snow = /schnee|verwehung/i.test(text)
+  const kinds = new Set()
+  if (snow || !ice) kinds.add('snow')
+  if (ice) kinds.add('ice')
+  return {
+    start: start < now ? now.startOf('hour') : start,
+    end,
+    kinds,
+    hours: 2,
+    iceCode: ice,
+    sleet: ice,
+    precip: 1,
+    official: true,
+  }
+}
+
+async function readJson(url, signal) {
+  const response = await fetch(url, { signal })
+  if (!response.ok) throw new Error(`weather ${response.status}`)
+  return response.json()
+}
+
 export async function loadWinter(signal) {
   if (cached && Date.now() - cached.at < CACHE_MS) return cached.places
+  const now = DateTime.now().setZone(ZONE)
+  const date = now.toISODate()
+  const lastDate = now.plus({ hours: 50 }).plus({ days: 1 }).toISODate()
   const forecasts = await Promise.all(WINTER_PLACES.map(async (place) => {
-    const url = new URL('https://api.open-meteo.com/v1/forecast')
-    url.searchParams.set('latitude', String(place.latitude))
-    url.searchParams.set('longitude', String(place.longitude))
-    url.searchParams.set('current', 'temperature_2m,weather_code')
-    url.searchParams.set('hourly', 'temperature_2m,precipitation,snowfall,weather_code')
-    url.searchParams.set('timezone', ZONE)
-    url.searchParams.set('forecast_days', '3')
-    const response = await fetch(url, { signal })
-    if (!response.ok) throw new Error(`weather ${response.status}`)
-    const body = await response.json()
-    const now = DateTime.now().setZone(ZONE)
+    const weatherUrl = new URL('https://api.brightsky.dev/weather')
+    weatherUrl.searchParams.set('lat', String(place.latitude))
+    weatherUrl.searchParams.set('lon', String(place.longitude))
+    weatherUrl.searchParams.set('date', date)
+    weatherUrl.searchParams.set('last_date', lastDate)
+    const currentUrl = new URL('https://api.brightsky.dev/current_weather')
+    currentUrl.searchParams.set('lat', String(place.latitude))
+    currentUrl.searchParams.set('lon', String(place.longitude))
+    const alertUrl = new URL('https://api.brightsky.dev/alerts')
+    alertUrl.searchParams.set('lat', String(place.latitude))
+    alertUrl.searchParams.set('lon', String(place.longitude))
+    const [forecast, current, alerts] = await Promise.all([
+      readJson(weatherUrl, signal),
+      readJson(currentUrl, signal),
+      readJson(alertUrl, signal),
+    ])
+    const rows = forecast.weather || []
+    const hourly = {
+      time: rows.map(row => row.timestamp),
+      temperature_2m: rows.map(row => row.temperature),
+      precipitation: rows.map(row => row.precipitation),
+      condition: rows.map(row => row.condition),
+    }
+    const windows = windowsFromHourly(hourly, now)
+    for (const alert of alerts.alerts || []) {
+      const window = alertWindow(alert, now)
+      if (window) windows.push(window)
+    }
     return {
       name: place.name,
-      currentTemp: Number(body.current?.temperature_2m),
-      windows: windowsFromHourly(body.hourly, now),
+      currentTemp: Number(current.weather?.temperature),
+      windows,
     }
   }))
   cached = { at: Date.now(), places: forecasts }
