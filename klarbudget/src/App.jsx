@@ -38,7 +38,7 @@ import {
   debtUsesSchedule,
 } from './lib/debtPayments'
 import { missingSchedulePaymentSlots, prepareDebtSaveFields } from './lib/debtSchedule'
-import { computeAnnualUtilityTotals, computeLatestPeriodStats, isMeterReset } from './lib/utilityHelpers'
+import { compareUtilityMonths, computeAnnualUtilityTotals, computeLatestPeriodStats, detectMeterJumps, isMeterReset, utilityYearExportRows } from './lib/utilityHelpers'
 import { buildInsights } from './lib/insights'
 import { hasSupabaseConfig, supabase } from './supabaseClient'
 const defaultSettings = {
@@ -58,7 +58,7 @@ const defaultSettings = {
 
 // const navItems = ['dashboard', 'journal', 'shopping', 'workAbsence', 'accounts', 'incomes', 'expenses', 'debts', 'calendar', 'insights', 'aiActions', 'kids']
 
-const BUILD_LABEL = 'KlarBudget build 2026-11-08 — acumulat anual utilități'
+const BUILD_LABEL = 'KlarBudget build 2026-12-15 — comparație lunară utilități'
 
 function App() {
   const { motion, cycleMotion } = useMotionSettings()
@@ -2090,6 +2090,24 @@ function UtilityReadings({ readings, currency, editing, formOpen, language, loca
     () => computeAnnualUtilityTotals(readings, settings, new Date()),
     [readings, settings],
   );
+  const monthCompare = useMemo(
+    () => compareUtilityMonths(readings, settings, new Date()),
+    [readings, settings],
+  );
+  const meterJumps = useMemo(
+    () => detectMeterJumps(readings, settings),
+    [readings, settings],
+  );
+
+  const monthTitle = (key) => {
+    const [year, month] = String(key || '').split('-').map(Number)
+    if (!year || !month) return key
+    return new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric' }).format(new Date(year, month - 1, 1))
+  }
+
+  const percentText = (value) => new Intl.NumberFormat(locale, {
+    maximumFractionDigits: Math.abs(value) >= 10 ? 0 : 1,
+  }).format(value)
 
   const configs = {
     gas: {
@@ -2541,16 +2559,34 @@ function UtilityReadings({ readings, currency, editing, formOpen, language, loca
           </p>
           <p style={{ margin: '0.2rem 0 0', fontSize: '0.82rem', color: '#6b7280' }}>{t('utilityAnnualHint')}</p>
         </div>
-        <div style={{
-          background: '#17463c',
-          color: '#fff',
-          borderRadius: '14px',
-          padding: '0.55rem 1rem',
-          fontWeight: 800,
-          fontSize: '0.95rem',
-          boxShadow: '0 4px 14px rgba(23,70,60,0.25)',
-        }}>
-          {(t('utilityAnnualTotal') || 'Total')}: {formatMoney(annualTotals.grandTotalCost, currency, locale)}
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem', alignItems: 'center' }}>
+          <button
+            type="button"
+            onClick={() => exportUtilityYearCsv(readings, settings, annualTotals.year, t)}
+            style={{
+              background: '#fff',
+              color: '#17463c',
+              borderRadius: '14px',
+              padding: '0.55rem 1rem',
+              fontWeight: 800,
+              fontSize: '0.88rem',
+              border: '1px solid #c9d8ce',
+              cursor: 'pointer',
+            }}
+          >
+            {t('utilityExportYear')}
+          </button>
+          <div style={{
+            background: '#17463c',
+            color: '#fff',
+            borderRadius: '14px',
+            padding: '0.55rem 1rem',
+            fontWeight: 800,
+            fontSize: '0.95rem',
+            boxShadow: '0 4px 14px rgba(23,70,60,0.25)',
+          }}>
+            {(t('utilityAnnualTotal') || 'Total')}: {formatMoney(annualTotals.grandTotalCost, currency, locale)}
+          </div>
         </div>
       </div>
 
@@ -2724,7 +2760,83 @@ function UtilityReadings({ readings, currency, editing, formOpen, language, loca
         </div>
       )}
 
+      {meterJumps.length > 0 && (
+        <div
+          role="status"
+          style={{
+            marginTop: '1.25rem',
+            background: '#fff7ed',
+            border: '1px solid #fdba74',
+            borderRadius: '16px',
+            padding: '0.9rem 1.1rem',
+            color: '#9a3412',
+          }}
+        >
+          <strong style={{ display: 'block', marginBottom: '0.35rem' }}>{t('utilityJumpTitle')}</strong>
+          <ul style={{ margin: 0, paddingLeft: '1.1rem', display: 'grid', gap: '0.35rem' }}>
+            {meterJumps.map((alert) => (
+              <li key={`${alert.type}-${alert.kind}`}>
+                {alert.kind === 'negative'
+                  ? fillUtilityText(t('utilityJumpNegative'), { name: t(alert.type) })
+                  : fillUtilityText(t('utilityJumpSpike'), {
+                    name: t(alert.type),
+                    ratio: percentText(alert.ratio),
+                    from: formatCalculatedVal(alert.previousDaily),
+                    to: formatCalculatedVal(alert.latestDaily),
+                    unit: alert.unit,
+                  })}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {renderAnnualSummary()}
+
+      <section
+        style={{
+          marginTop: '1.25rem',
+          background: '#fff',
+          borderRadius: '20px',
+          border: '1px solid #d5e3d8',
+          boxShadow: '0 8px 28px rgba(23, 70, 60, 0.06)',
+          padding: '1.15rem 1.35rem 1.3rem',
+        }}
+      >
+        <p style={{ margin: 0, fontSize: '0.72rem', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase', color: '#5f7268' }}>
+          {t('utilityMonthCompareTitle')}
+        </p>
+        <p style={{ margin: '0.25rem 0 0.9rem', fontSize: '0.82rem', color: '#6b7280' }}>
+          {monthTitle(monthCompare.currentKey)} · {monthTitle(monthCompare.previousKey)}. {t('utilityMonthCompareHint')}
+        </p>
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+          gap: '0.9rem',
+        }}>
+          {annualTiles.map((tile) => {
+            const row = monthCompare.byType[tile.type]
+            const cfg = configs[tile.type]
+            const tone = monthTone(row)
+            return (
+              <div key={tile.type} style={{ border: `1px solid ${cfg.borderColor}`, borderRadius: '14px', padding: '0.9rem 1rem', background: cfg.gradientSoft }}>
+                <strong style={{ color: cfg.accentDark }}>{tile.icon} {tile.title}</strong>
+                <p style={{ margin: '0.55rem 0 0.15rem', fontSize: '0.75rem', color: '#6b7280' }}>{t('utilityMonthCurrent')}</p>
+                <p style={{ margin: 0, fontSize: '1.2rem', fontWeight: 900, color: '#15231f' }}>
+                  {row.hasCurrentReading ? formatCalculatedVal(row.current) : '—'}{' '}
+                  <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#6b7280' }}>{row.unit}</span>
+                </p>
+                <p style={{ margin: '0.45rem 0 0', fontSize: '0.75rem', color: '#6b7280' }}>
+                  {t('utilityMonthPrevious')}: {formatCalculatedVal(row.previous)} {row.unit}
+                </p>
+                <p style={{ margin: '0.4rem 0 0', fontSize: '0.82rem', fontWeight: 800, color: tone.color }}>
+                  {monthDeltaLabel(row, t, percentText)}
+                </p>
+              </div>
+            )
+          })}
+        </div>
+      </section>
 
       {/* 3 Main Cards */}
       <div style={{
@@ -3390,6 +3502,70 @@ function exportWorkAbsenceCsv(absences, scope, t) {
 function csvCell(value) {
   const text = String(value ?? '')
   return `"${text.replaceAll('"', '""')}"`
+}
+
+function fillUtilityText(template, values) {
+  return Object.entries(values).reduce(
+    (text, [key, value]) => text.replaceAll(`{${key}}`, String(value)),
+    String(template || ''),
+  )
+}
+
+function monthTone(row) {
+  if (row.currentProblem && !row.hasCurrentReading) return { color: '#c2410c' }
+  if (row.percent == null || Math.abs(row.percent) < 1) return { color: '#6b7280' }
+  return { color: row.percent > 0 ? '#c2410c' : '#15803d' }
+}
+
+function monthDeltaLabel(row, t, formatPercent) {
+  if (row.currentProblem && !row.hasCurrentReading) return t('utilityMonthCheck')
+  if (!row.hasCurrentReading) return t('utilityMonthEmpty')
+  if (row.percent == null) return t('utilityMonthNew')
+  if (Math.abs(row.percent) < 1) return t('utilityMonthFlat')
+  const key = row.percent > 0 ? 'utilityMonthUp' : 'utilityMonthDown'
+  return fillUtilityText(t(key), { percent: formatPercent(row.percent) })
+}
+
+function utilityExportNote(item, t) {
+  if (item.baseline) return t('utilityExportBaseline')
+  if (item.error) return t('utilityExportError')
+  return ''
+}
+
+function exportUtilityYearCsv(readings, settings, year, t) {
+  const body = utilityYearExportRows(readings, settings, year)
+  const rows = [
+    [
+      t('utilityExportType'),
+      t('utilityExportDate'),
+      t('utilityExportIndex'),
+      t('utilityExportConsumption'),
+      t('utilityExportUnit'),
+      t('utilityExportDays'),
+      t('utilityExportCost'),
+      t('utilityExportNote'),
+    ],
+    ...body.map((item) => [
+      t(item.type),
+      item.date,
+      item.value ?? '',
+      item.consumption === '' ? '' : Number(item.consumption).toFixed(2),
+      item.unit,
+      item.days,
+      item.cost === '' ? '' : Number(item.cost).toFixed(2),
+      utilityExportNote(item, t),
+    ]),
+  ]
+  const csv = rows.map((row) => row.map(csvCell).join(';')).join('\n')
+  const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `klarbudget-utilitati-${year}.csv`
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
 }
 
 

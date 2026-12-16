@@ -221,3 +221,154 @@ export function computeAnnualUtilityTotals(readings = [], settings = {}, referen
 
   return { year, byType, grandTotalCost, hasAnyData: grandTotalCost > 0 || types.some((t) => byType[t].consumption > 0) }
 }
+
+const METER_TYPES = ['electricity', 'gas', 'water']
+const SPIKE_RATIO = 1.5
+const SPIKE_MIN_PREVIOUS_DAYS = 7
+
+function monthKeyFromDate(value) {
+  const match = String(value || '').match(/^(\d{4})-(\d{2})/)
+  return match ? `${match[1]}-${match[2]}` : ''
+}
+
+function shiftMonthKey(year, monthIndex) {
+  const date = new Date(year, monthIndex, 1)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+}
+
+function countedConsumption(row) {
+  if (!row || row.isBaseline || row.isError || !row.reading_date) return null
+  const consumption = Math.max(0, Number(row.consumption) || 0)
+  const cost = Math.max(0, Number(row.cost) || 0)
+  if (consumption <= 0 && cost <= 0) return null
+  return { consumption, cost }
+}
+
+/**
+ * Consumul citirii intră în luna datei citirii, la fel ca totalul anual.
+ * Luna curentă fără nicio citire nu primește procent: lipsa citirii nu e o scădere.
+ */
+export function compareUtilityMonths(readings = [], settings = {}, referenceDate = new Date()) {
+  const data = computeUtilityData(readings, settings)
+  const currentKey = shiftMonthKey(referenceDate.getFullYear(), referenceDate.getMonth())
+  const previousKey = shiftMonthKey(referenceDate.getFullYear(), referenceDate.getMonth() - 1)
+  const byType = {}
+
+  METER_TYPES.forEach((type) => {
+    let current = 0
+    let previous = 0
+    let currentCost = 0
+    let previousCost = 0
+    let hasCurrentReading = false
+    let currentProblem = false
+
+    data[type].readings.forEach((row) => {
+      const key = monthKeyFromDate(row.reading_date)
+      if (key === currentKey && row.isError) currentProblem = true
+      const counted = countedConsumption(row)
+      if (!counted) return
+      if (key === currentKey) {
+        current += counted.consumption
+        currentCost += counted.cost
+        hasCurrentReading = true
+      } else if (key === previousKey) {
+        previous += counted.consumption
+        previousCost += counted.cost
+      }
+    })
+
+    const comparable = hasCurrentReading && previous > 0
+    const delta = current - previous
+    const percent = comparable ? (delta / previous) * 100 : null
+
+    byType[type] = {
+      current,
+      previous,
+      currentCost,
+      previousCost,
+      delta,
+      percent,
+      hasCurrentReading,
+      currentProblem,
+      unit: data[type].unit,
+    }
+  })
+
+  return { currentKey, previousKey, byType }
+}
+
+/**
+ * Ultima perioadă față de perioada comparabilă dinainte.
+ * Scădere de index = citire greșită sau contor nou.
+ * Creștere = consum zilnic de cel puțin 1,5 ori, doar dacă perioada anterioară are măcar 7 zile.
+ */
+export function detectMeterJumps(readings = [], settings = {}) {
+  const data = computeUtilityData(readings, settings)
+  const alerts = []
+
+  METER_TYPES.forEach((type) => {
+    const periods = data[type].readings.filter((row) => row.reading_date && !row.isBaseline)
+    const latest = periods[0]
+    if (!latest) return
+
+    if (latest.isError) {
+      alerts.push({
+        type,
+        kind: 'negative',
+        unit: data[type].unit,
+        date: latest.reading_date,
+      })
+      return
+    }
+
+    const previous = periods.slice(1).find((row) => (
+      !row.isError && row.days >= SPIKE_MIN_PREVIOUS_DAYS && Number(row.consumption) > 0
+    ))
+    if (!previous || !(latest.days > 0) || !(Number(latest.consumption) > 0)) return
+
+    const latestDaily = Number(latest.consumption) / latest.days
+    const previousDaily = Number(previous.consumption) / previous.days
+    if (!(previousDaily > 0)) return
+
+    const ratio = latestDaily / previousDaily
+    if (ratio < SPIKE_RATIO) return
+
+    alerts.push({
+      type,
+      kind: 'spike',
+      unit: data[type].unit,
+      ratio,
+      latestDaily,
+      previousDaily,
+      date: latest.reading_date,
+    })
+  })
+
+  return alerts
+}
+
+export function utilityYearExportRows(readings = [], settings = {}, year = new Date().getFullYear()) {
+  const data = computeUtilityData(readings, settings)
+  const rows = []
+
+  METER_TYPES.forEach((type) => {
+    data[type].readings.forEach((row) => {
+      if (Number(monthKeyFromDate(row.reading_date).slice(0, 4)) !== Number(year)) return
+      const counted = countedConsumption(row)
+      rows.push({
+        type,
+        date: String(row.reading_date).slice(0, 10),
+        value: row.value,
+        consumption: counted ? counted.consumption : '',
+        unit: data[type].unit,
+        days: row.days || '',
+        cost: counted ? counted.cost : '',
+        baseline: Boolean(row.isBaseline),
+        error: Boolean(row.isError),
+      })
+    })
+  })
+
+  rows.sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.type.localeCompare(b.type))
+  return rows
+}
